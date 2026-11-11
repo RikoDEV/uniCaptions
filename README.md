@@ -102,3 +102,7 @@ The code is a Cargo workspace:
 ## Author
 
 Created by [RikoDEV](https://riko.dev)
+
+## License
+
+Released under the [MIT License](LICENSE).

@@ -4,6 +4,7 @@ description = "uniCaptions engine: audio capture, speech recognition, translatio
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
