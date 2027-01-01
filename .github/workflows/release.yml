@@ -35,6 +35,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Take the version from the tag
+        # The installers, the app and the tag must agree on the version.
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sed -i.bak "s/^version = \".*\"/version = \"$version\"/" Cargo.toml
+          rm Cargo.toml.bak
+          grep -qx "version = \"$version\"" <(tr -d '\r' < Cargo.toml)
+
       - name: Install Linux system dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
