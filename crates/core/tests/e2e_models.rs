@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use unicaptions_core::events::NullSink;
-use unicaptions_core::{asr, audio, translate, CaptionEvent, Paths};
+use unicaptions_core::{asr, audio, translate, Paths};
 
 fn test_paths() -> Paths {
     let home = std::env::var_os("UNICAPTIONS_TEST_HOME")
@@ -18,9 +18,10 @@ fn test_paths() -> Paths {
 }
 
 /// The words a caption event adds.
-fn caption_text(event: &CaptionEvent) -> String {
+#[cfg(windows)]
+fn caption_text(event: &unicaptions_core::CaptionEvent) -> String {
     let mut text = String::new();
-    if let CaptionEvent::Append { words, .. } = event {
+    if let unicaptions_core::CaptionEvent::Append { words, .. } = event {
         words.iter().for_each(|w| w.append_to(&mut text));
     }
     text

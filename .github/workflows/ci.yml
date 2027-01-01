@@ -50,11 +50,13 @@ jobs:
         shell: pwsh
         run: echo "CARGO_TARGET_DIR=C:\ct" >> $env:GITHUB_ENV
 
-      - name: Resolve latest Vulkan SDK version (Windows)
+      - name: Select the Vulkan SDK version (Windows)
+        # Pinned: the shader compiler in 1.4.370 rejects whisper.cpp's shaders
+        # ("RoundingModeRTE execution mode must not be specified multiple times").
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $ver = (Invoke-RestMethod -Uri "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
+          $ver = "1.4.357.0"
           echo "VULKAN_SDK_VERSION=$ver" >> $env:GITHUB_ENV
           echo "VULKAN_SDK=C:\VulkanSDK\$ver" >> $env:GITHUB_ENV
           echo "C:\VulkanSDK\$ver\Bin" >> $env:GITHUB_PATH
@@ -73,7 +75,7 @@ jobs:
         if: matrix.os == 'windows-latest' && steps.vulkan-sdk-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe" -OutFile "$env:RUNNER_TEMP\vulkan_sdk.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkan_sdk.exe" -OutFile "$env:RUNNER_TEMP\vulkan_sdk.exe"
           & "$env:RUNNER_TEMP\vulkan_sdk.exe" --root "$env:VULKAN_SDK" --accept-licenses --default-answer --confirm-command install
 
       - uses: dtolnay/rust-toolchain@stable

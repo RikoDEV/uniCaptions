@@ -14,7 +14,9 @@ whisper-rs = "0.16"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "multipart", "json"] }
 futures-util = "0.3"
 keyring = "3"
-ort = { version = "2.0.0-rc.13", features = ["download-binaries"] }
+# The default features except `copy-dylibs`: it crashes with the build directory
+# layout of Cargo 1.100+, and only copies DirectML.dll, which Windows includes.
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-27"] }
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 ndarray = "0.16"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
