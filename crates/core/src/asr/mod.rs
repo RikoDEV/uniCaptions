@@ -2,15 +2,15 @@ mod cloud;
 pub mod stream;
 
 use crate::audio;
-use crate::events::{CaptionEvent, EventSink, ModelKind, SharedSink, UiEvent};
+use crate::events::{CaptionEvent, CaptionWord, EventSink, ModelKind, SharedSink, Track, UiEvent};
 use crate::paths::Paths;
-use crate::translate::Router;
+use crate::translate::live::{self, TranslateQueue};
 use futures_util::StreamExt;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stream::{StreamState, Word};
@@ -19,9 +19,6 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 const WHISPER_SIZES: [&str; 4] = ["tiny", "base", "small", "medium"];
 const TARGET_SAMPLE_RATE: u32 = 16_000;
-/// Longest audio context handed to whisper per call. Longer context gives
-/// better accuracy; shorter windows keep the text responsive.
-const WINDOW_SECONDS: f32 = 3.0;
 /// Local models are fast (tens to a few hundred ms per window on a GPU), so we
 /// show a first caption as soon as there is this much audio and then refresh
 /// it every `LOCAL_STEP_SECONDS` of new audio over a rolling window. (The old
@@ -29,13 +26,18 @@ const WINDOW_SECONDS: f32 = 3.0;
 /// added 2-4.5 s of avoidable delay.)
 const LOCAL_MIN_SECONDS: f32 = 1.0;
 const LOCAL_STEP_SECONDS: f32 = 0.4;
-/// Cloud ASR costs money per request and has network latency, so it keeps a
-/// coarser cadence.
+/// Cloud ASR costs money per second of audio sent and has network latency, so it
+/// runs less often and on shorter windows.
 const CLOUD_MIN_SECONDS: f32 = 1.5;
-const CLOUD_STEP_SECONDS: f32 = 1.5;
-/// A caption is cleared once this much trailing audio is silent. Holding it a
-/// little keeps captions readable across short pauses.
-const SILENCE_HOLD_SECONDS: f32 = 2.0;
+const CLOUD_STEP_SECONDS: f32 = 2.0;
+/// Longest stretch of uninterrupted speech that is transcribed as one piece.
+const LOCAL_WINDOW_SECONDS: f32 = 12.0;
+const CLOUD_WINDOW_SECONDS: f32 = 8.0;
+/// After this much silence the last sentence is taken as finished.
+const SILENCE_FINISH_SECONDS: f32 = 1.2;
+/// A caption is cleared once this much trailing audio is silent: long enough to
+/// finish reading the last line and its translation.
+const SILENCE_HOLD_SECONDS: f32 = 4.0;
 /// How often the worker checks for new audio.
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Level-meter events are emitted at most this often.
@@ -43,14 +45,12 @@ const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 const SILENCE_RMS_THRESHOLD: f32 = 0.004;
 /// Once words were committed, the next pass needs a little audio: Whisper is
 /// unreliable on windows much shorter than this and drops words.
-const LOCAL_MIN_AFTER_COMMIT_SECONDS: f32 = 0.8;
+const MIN_AFTER_COMMIT_SECONDS: f32 = 0.8;
 /// Hard cap on buffered audio if recognition ever falls far behind.
 const MAX_AUDIO_SECONDS: f32 = 20.0;
 /// Segments Whisper is this sure contain no speech are discarded (it tends to
 /// hallucinate text on silence/noise).
 const NO_SPEECH_THRESHOLD: f32 = 0.6;
-/// How many trailing words are sent to the translator.
-const TRANSLATE_TAIL_WORDS: usize = 24;
 /// Cap on whisper.cpp threads: beyond this, per-thread scheduling overhead
 /// outweighs the gains on the short (few-second) windows we transcribe.
 const MAX_WHISPER_THREADS: i32 = 8;
@@ -58,15 +58,6 @@ const MAX_WHISPER_THREADS: i32 = 8;
 pub enum AsrConfig {
     Local(PathBuf),
     Cloud(String),
-}
-
-pub enum TranslateConfig {
-    Local(Box<Router>),
-    Cloud {
-        api_key: String,
-        target_lang: String,
-    },
-    None,
 }
 
 pub struct CaptioningHandle {
@@ -89,130 +80,6 @@ impl CaptioningHandle {
             let _ = w.join();
         }
     }
-}
-
-struct PendingTranslation {
-    text: String,
-    timestamp: u128,
-    /// Spoken language of `text`, when known.
-    source: Option<String>,
-}
-
-/// Hands the latest untranslated caption off to the translation worker
-/// thread. Only the most recent text is kept: if translation (a blocking,
-/// non-KV-cached autoregressive decode for local models) falls behind the
-/// rate of new captions, we want the freshest text next, not a growing
-/// backlog of stale ones.
-struct TranslateSlot {
-    pending: Mutex<Option<PendingTranslation>>,
-    cvar: Condvar,
-}
-
-impl TranslateSlot {
-    fn set(&self, text: String, timestamp: u128, source: Option<String>) {
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = Some(PendingTranslation {
-                text,
-                timestamp,
-                source,
-            });
-            self.cvar.notify_one();
-        }
-    }
-
-    fn clear(&self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = None;
-        }
-    }
-}
-
-/// Spawns a dedicated thread that translates captions off the ASR hot path,
-/// so a slow translation (cloud round-trip, or the non-KV-cached local ONNX
-/// decode loop) never delays the next transcription window or the original-
-/// language caption reaching the overlay. Returns `None`/`None` when
-/// translation is disabled, so callers can skip the hand-off entirely.
-fn spawn_translate_worker(
-    sink: SharedSink,
-    rt: Handle,
-    stop_flag: Arc<AtomicBool>,
-    mut translate_config: TranslateConfig,
-) -> (Option<Arc<TranslateSlot>>, Option<thread::JoinHandle<()>>) {
-    if matches!(translate_config, TranslateConfig::None) {
-        return (None, None);
-    }
-
-    let slot = Arc::new(TranslateSlot {
-        pending: Mutex::new(None),
-        cvar: Condvar::new(),
-    });
-    let slot_worker = slot.clone();
-
-    let handle = thread::Builder::new()
-        .name("unicaptions-translate".into())
-        .spawn(move || loop {
-            let job = {
-                let guard = match slot_worker.pending.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                let mut guard = guard;
-                loop {
-                    if let Some(job) = guard.take() {
-                        break job;
-                    }
-                    if stop_flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    guard = match slot_worker
-                        .cvar
-                        .wait_timeout(guard, Duration::from_millis(200))
-                    {
-                        Ok((g, _)) => g,
-                        Err(_) => return,
-                    };
-                }
-            };
-
-            let translated = match &mut translate_config {
-                TranslateConfig::Local(router) => {
-                    router.translate(&job.text, job.source.as_deref())
-                }
-                TranslateConfig::Cloud {
-                    api_key,
-                    target_lang,
-                } if job.source.as_deref() == Some(target_lang.as_str()) => None,
-                TranslateConfig::Cloud {
-                    api_key,
-                    target_lang,
-                } => {
-                    match rt.block_on(crate::translate::cloud::translate(
-                        api_key,
-                        &job.text,
-                        target_lang,
-                    )) {
-                        Ok(t) => Some(t),
-                        Err(e) => {
-                            eprintln!("cloud translation error: {e}");
-                            None
-                        }
-                    }
-                }
-                TranslateConfig::None => None,
-            };
-
-            if let Some(translated) = translated {
-                sink.emit(UiEvent::Caption(CaptionEvent {
-                    text: job.text,
-                    translated_text: Some(translated),
-                    is_final: true,
-                    timestamp: job.timestamp,
-                }));
-            }
-        })
-        .ok();
-
-    (Some(slot), handle)
 }
 
 fn validate_size(size: &str) -> Result<&str, String> {
@@ -329,7 +196,7 @@ pub fn start_captioning(
     rt: Handle,
     asr_config: AsrConfig,
     language: String,
-    translate_config: TranslateConfig,
+    translation: Option<live::Backend>,
     audio_source: String,
 ) -> Result<CaptioningHandle, String> {
     let whisper_ctx = match &asr_config {
@@ -365,28 +232,53 @@ pub fn start_captioning(
             }
         })?;
 
-    let (translate_slot, translate_worker) = spawn_translate_worker(
-        sink.clone(),
-        rt.clone(),
-        stop_flag.clone(),
-        translate_config,
-    );
+    let (queue, translate_worker) = translation
+        .and_then(|backend| live::spawn(sink.clone(), rt.clone(), stop_flag.clone(), backend))
+        .unzip();
 
     let stop_worker = stop_flag.clone();
     let worker = thread::Builder::new()
         .name("unicaptions-asr".into())
         .spawn(move || {
-            run_asr_loop(
-                whisper_ctx,
-                cloud_asr_key,
-                buffer,
-                level,
-                sink,
-                rt,
-                stop_worker,
-                language,
-                translate_slot,
-            )
+            let captioner = |cadence| Captioner::new(sink, queue, &language, cadence);
+            match (whisper_ctx, cloud_asr_key) {
+                (Some(ctx), _) => match ctx.create_state() {
+                    Ok(mut state) => {
+                        // The first inference on a GPU backend compiles its compute
+                        // pipelines, which can take ~2 s. Pay that now, on silence, so
+                        // the first real caption is not delayed by it (audio keeps
+                        // buffering meanwhile).
+                        let silence = vec![0.0f32; TARGET_SAMPLE_RATE as usize];
+                        let _ = transcribe_local(&mut state, &silence, &language);
+                        captioner(LOCAL_CADENCE).run(
+                            &buffer,
+                            &level,
+                            &stop_worker,
+                            |audio, language| transcribe_words(&mut state, audio, language),
+                        );
+                    }
+                    Err(e) => eprintln!("failed to create whisper state: {e}"),
+                },
+                (None, Some(key)) => captioner(CLOUD_CADENCE).run(
+                    &buffer,
+                    &level,
+                    &stop_worker,
+                    |audio, language| {
+                        let wav = audio::encode_wav_pcm16(audio, TARGET_SAMPLE_RATE);
+                        let t = rt.block_on(cloud::transcribe(&key, wav, language))?;
+                        let words = if is_annotation(&t.text) {
+                            Vec::new()
+                        } else {
+                            untimed_words(&t.text)
+                        };
+                        Ok(Transcription {
+                            words,
+                            detected_lang: t.language.map(str::to_string),
+                        })
+                    },
+                ),
+                (None, None) => {}
+            }
         })
         .map_err(|e| e.to_string())?;
 
@@ -627,6 +519,14 @@ impl LanguageLock {
         }
     }
 
+    /// The best guess of the spoken language, even if it is not certain yet.
+    fn guess(&self) -> Option<&str> {
+        match (&self.locked, &self.candidate) {
+            (Some(lang), _) | (None, Some((lang, _))) => Some(lang),
+            _ => (!self.auto).then_some(self.configured.as_str()),
+        }
+    }
+
     /// A new utterance may be in a different language.
     fn reset_utterance(&mut self) {
         self.locked = None;
@@ -686,314 +586,276 @@ fn trailing_silence_start(audio: &[f32], min_secs: f32) -> Option<f32> {
     Some(start_sample as f32 / sr)
 }
 
-/// When to run the recogniser, in samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// When to run the recogniser, in seconds of audio.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Cadence {
-    window: usize,
-    min: usize,
-    step: usize,
+    /// Needed before the first pass of an utterance.
+    min_secs: f32,
+    /// New audio needed between two passes.
+    step_secs: f32,
+    max_window_secs: f32,
 }
+
+const LOCAL_CADENCE: Cadence = Cadence {
+    min_secs: LOCAL_MIN_SECONDS,
+    step_secs: LOCAL_STEP_SECONDS,
+    max_window_secs: LOCAL_WINDOW_SECONDS,
+};
+const CLOUD_CADENCE: Cadence = Cadence {
+    min_secs: CLOUD_MIN_SECONDS,
+    step_secs: CLOUD_STEP_SECONDS,
+    max_window_secs: CLOUD_WINDOW_SECONDS,
+};
 
 impl Cadence {
-    fn new(local: bool) -> Self {
-        let samples = |secs: f32| (TARGET_SAMPLE_RATE as f32 * secs) as usize;
-        let (min, step) = if local {
-            (LOCAL_MIN_SECONDS, LOCAL_STEP_SECONDS)
+    /// `buffered` samples are available, `new_since_last` of them arrived since
+    /// the previous run; `first`: nothing was recognised yet.
+    fn ready(&self, buffered: usize, new_since_last: usize, first: bool) -> bool {
+        let min = if first {
+            self.min_secs
         } else {
-            (CLOUD_MIN_SECONDS, CLOUD_STEP_SECONDS)
+            MIN_AFTER_COMMIT_SECONDS
         };
+        buffered >= seconds(min) && new_since_last >= seconds(self.step_secs)
+    }
+}
+
+/// Is any 100 ms frame louder than `threshold`?
+fn has_speech(samples: &[f32], threshold: f32) -> bool {
+    const FRAME: usize = (TARGET_SAMPLE_RATE as usize) / 10;
+    samples.chunks(FRAME).any(|f| audio::rms(f) >= threshold)
+}
+
+/// Buffered audio plus everything needed to turn it into captions. Both
+/// recognisers (local Whisper and the cloud API) share it and only differ in the
+/// `recognize` function and the cadence.
+struct Captioner {
+    sink: SharedSink,
+    queue: Option<Arc<TranslateQueue>>,
+    cadence: Cadence,
+    audio: Vec<f32>,
+    new_since: usize,
+    silence: SilenceTracker,
+    stream: StreamState,
+    lang: LanguageLock,
+    /// When the current utterance started; see [`CaptionEvent::Append`].
+    session: u128,
+    /// Words were shown since the last clear.
+    showing: bool,
+    /// Words were shown since the translator was last told to finish.
+    unfinished: bool,
+}
+
+impl Captioner {
+    fn new(
+        sink: SharedSink,
+        queue: Option<Arc<TranslateQueue>>,
+        language: &str,
+        cadence: Cadence,
+    ) -> Self {
         Self {
-            window: samples(WINDOW_SECONDS),
-            min: samples(min),
-            step: samples(step),
+            sink,
+            queue,
+            cadence,
+            audio: Vec::new(),
+            new_since: 0,
+            silence: SilenceTracker::default(),
+            stream: StreamState::new(cadence.max_window_secs),
+            lang: LanguageLock::new(language),
+            session: now_ms(),
+            showing: false,
+            unfinished: false,
         }
     }
 
-    /// `buffered` samples are available, `new_since_last` of them arrived since
-    /// the previous run.
-    fn ready(&self, buffered: usize, new_since_last: usize) -> bool {
-        buffered >= self.min && new_since_last >= self.step
+    fn show(&mut self, words: Vec<CaptionWord>) {
+        if words.is_empty() {
+            return;
+        }
+        self.showing = true;
+        self.unfinished = true;
+        if let Some(queue) = &self.queue {
+            queue.push(&words, self.session, self.lang.effective().as_deref());
+        }
+        self.sink.emit(UiEvent::Caption(CaptionEvent::Append {
+            track: Track::Original,
+            session: self.session,
+            words,
+        }));
     }
-}
 
-/// Is any 100 ms frame within the trailing `hold` samples louder than `threshold`?
-fn has_recent_speech(samples: &[f32], hold: usize, threshold: f32) -> bool {
-    const FRAME: usize = (TARGET_SAMPLE_RATE as usize) / 10;
-    let tail = &samples[samples.len().saturating_sub(hold)..];
-    tail.chunks(FRAME).any(|f| audio::rms(f) >= threshold)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_asr_loop(
-    whisper_ctx: Option<WhisperContext>,
-    cloud_asr_key: Option<String>,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    level: Arc<Mutex<f32>>,
-    sink: SharedSink,
-    rt: Handle,
-    stop_flag: Arc<AtomicBool>,
-    language: String,
-    translate_slot: Option<Arc<TranslateSlot>>,
-) {
-    match (whisper_ctx, cloud_asr_key) {
-        (Some(ctx), _) => match ctx.create_state() {
-            Ok(state) => run_local_loop(
-                state,
-                buffer,
-                level,
-                sink,
-                stop_flag,
-                language,
-                translate_slot,
-            ),
-            Err(e) => eprintln!("failed to create whisper state: {e}"),
-        },
-        (None, Some(key)) => run_cloud_loop(
-            key,
-            buffer,
-            level,
-            sink,
-            rt,
-            stop_flag,
-            language,
-            translate_slot,
-        ),
-        (None, None) => {}
-    }
-}
-
-fn emit_clear(sink: &SharedSink, slot: &Option<Arc<TranslateSlot>>) {
-    if let Some(slot) = slot {
-        slot.clear();
-    }
-    sink.emit(UiEvent::Caption(CaptionEvent::clear(now_ms())));
-}
-
-fn emit_caption(
-    sink: &SharedSink,
-    slot: &Option<Arc<TranslateSlot>>,
-    text: String,
-    source: Option<String>,
-) {
-    let timestamp = now_ms();
-    sink.emit(UiEvent::Caption(CaptionEvent {
-        text: text.clone(),
-        translated_text: None,
-        is_final: true,
-        timestamp,
-    }));
-    // Translating the whole accumulated text would be slow and its result
-    // always stale; translate just the latest words.
-    if let Some(slot) = slot {
-        slot.set(
-            StreamState::tail_words(&text, TRANSLATE_TAIL_WORDS),
-            timestamp,
-            source,
-        );
-    }
-}
-
-/// Local Whisper: YouTube-style captions. Audio accumulates; the whole
-/// uncommitted window is re-transcribed every few hundred ms, words that two
-/// consecutive passes agree on are committed (and their audio dropped), and
-/// only the last few words may still change.
-fn run_local_loop(
-    mut state: whisper_rs::WhisperState,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    level: Arc<Mutex<f32>>,
-    sink: SharedSink,
-    stop_flag: Arc<AtomicBool>,
-    language: String,
-    translate_slot: Option<Arc<TranslateSlot>>,
-) {
-    let cadence = Cadence::new(true);
-    let sr = TARGET_SAMPLE_RATE as f32;
-    let silence_hold = (sr * SILENCE_HOLD_SECONDS) as usize;
-    let min_after_commit = (sr * LOCAL_MIN_AFTER_COMMIT_SECONDS) as usize;
-    let max_audio = (sr * MAX_AUDIO_SECONDS) as usize;
-
-    // The first inference on a GPU backend compiles its compute pipelines,
-    // which can take ~2 s. Pay that now, on silence, so the first real caption
-    // is not delayed by it (audio keeps buffering meanwhile).
-    let silence = vec![0.0f32; TARGET_SAMPLE_RATE as usize];
-    let _ = transcribe_local(&mut state, &silence, &language);
-
-    let mut audio: Vec<f32> = Vec::new();
-    let mut new_since = 0usize;
-    let mut silence = SilenceTracker::default();
-    let mut stream = StreamState::new();
-    let mut lang = LanguageLock::new(&language);
-    let mut last_display = String::new();
-    let mut last_level_emit = std::time::Instant::now();
-
-    while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(POLL_INTERVAL);
-
-        if last_level_emit.elapsed() >= LEVEL_INTERVAL {
-            last_level_emit = std::time::Instant::now();
-            if let Ok(lvl) = level.lock() {
-                sink.emit(UiEvent::AudioLevel(*lvl));
+    /// The speaker paused: nothing more will be added to the sentence.
+    fn finish_translation(&mut self) {
+        if std::mem::take(&mut self.unfinished) {
+            if let Some(queue) = &self.queue {
+                queue.finish(self.lang.guess());
             }
         }
+    }
 
-        // Take whatever the capture thread has gathered.
-        if let Ok(mut buf) = buffer.lock() {
-            silence.push(&buf, SILENCE_RMS_THRESHOLD);
-            new_since += buf.len();
-            audio.append(&mut buf);
+    /// Ends the utterance and empties the overlay.
+    fn clear(&mut self) {
+        self.session = now_ms();
+        if std::mem::take(&mut self.showing) {
+            if let Some(queue) = &self.queue {
+                queue.clear();
+            }
+            self.sink
+                .emit(UiEvent::Caption(CaptionEvent::Clear { at: self.session }));
         }
-        if audio.len() > max_audio {
-            let excess = audio.len() - max_audio;
-            audio.drain(..excess);
+        self.unfinished = false;
+        self.stream.reset();
+        self.lang.reset_utterance();
+        self.audio.clear();
+        self.new_since = 0;
+    }
+
+    fn keep_last(&mut self, secs: f32) {
+        let keep = seconds(secs);
+        if self.audio.len() > keep {
+            self.cut(self.audio.len() - keep);
+        }
+    }
+
+    fn cut(&mut self, samples: usize) {
+        self.audio.drain(..samples);
+        self.stream.cut(samples as f32 / TARGET_SAMPLE_RATE as f32);
+    }
+
+    /// Takes newly captured audio and runs the recogniser if it is time to.
+    fn feed(
+        &mut self,
+        samples: &mut Vec<f32>,
+        recognize: impl FnOnce(&[f32], &str) -> Result<Transcription, String>,
+    ) {
+        self.silence.push(samples, SILENCE_RMS_THRESHOLD);
+        self.new_since += samples.len();
+        self.audio.append(samples);
+        if self.audio.len() > seconds(MAX_AUDIO_SECONDS) {
+            self.keep_last(MAX_AUDIO_SECONDS);
         }
 
         // Idle (no caption in progress) and nothing but silence buffered: keep a
         // short lead-in so the first word is not clipped, but do not accumulate.
-        if stream.is_empty() && !has_recent_speech(&audio, audio.len(), SILENCE_RMS_THRESHOLD) {
-            let keep = (sr * 0.5) as usize;
-            if audio.len() > keep {
-                audio.drain(..audio.len() - keep);
-            }
-            new_since = 0;
-            continue;
+        if self.stream.is_empty() && !has_speech(&self.audio, SILENCE_RMS_THRESHOLD) {
+            self.keep_last(0.5);
+            self.new_since = 0;
+            return;
         }
 
-        // Speech over: clear the caption and start fresh for the next utterance.
         // (Silence is measured in real time, not on the trimmed buffer.)
-        if !stream.is_empty() && silence.silent_for(silence_hold) {
-            if !last_display.is_empty() {
-                last_display.clear();
-                emit_clear(&sink, &translate_slot);
-            }
-            stream.reset();
-            lang.reset_utterance();
-            audio.clear();
-            new_since = 0;
-            continue;
+        if self.silence.silent_for(seconds(SILENCE_FINISH_SECONDS)) {
+            self.finish_translation();
+        }
+        if !self.stream.is_empty() && self.silence.silent_for(seconds(SILENCE_HOLD_SECONDS)) {
+            self.clear();
+            return;
         }
 
-        let min_len = if stream.is_empty() {
-            cadence.min
-        } else {
-            min_after_commit
-        };
-        if audio.len() < min_len || new_since < cadence.step {
-            continue;
+        if !self
+            .cadence
+            .ready(self.audio.len(), self.new_since, self.stream.is_empty())
+        {
+            return;
         }
-        new_since = 0;
+        self.new_since = 0;
 
-        // Nothing but silence is buffered (everything before it is already frozen):
+        // Nothing but silence is buffered (everything before it is already shown):
         // there is nothing to transcribe, and Whisper invents words on silence.
-        let trailing = trailing_silence_start(&audio, stream::PAUSE_SECS);
+        let trailing = trailing_silence_start(&self.audio, stream::PAUSE_SECS);
         if trailing.is_some_and(|start| start < 0.05) {
-            let keep = (sr * 0.3) as usize; // lead-in for the next word
-            if audio.len() > keep {
-                audio.drain(..audio.len() - keep);
-            }
-            continue;
+            self.keep_last(0.3); // lead-in for the next word
+            return;
         }
 
-        let result = match transcribe_words(&mut state, &audio, lang.current()) {
+        let result = match recognize(&self.audio, self.lang.current()) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("whisper inference error: {e}");
-                continue;
+                eprintln!("speech recognition error: {e}");
+                return;
             }
         };
-        lang.observe(result.detected_lang, !result.words.is_empty());
+        self.lang
+            .observe(result.detected_lang, !result.words.is_empty());
 
-        let audio_secs = audio.len() as f32 / sr;
-        let update = stream.update(result.words, audio_secs, trailing);
-        if let Some(cut) = update.cut_secs {
-            let n = ((cut * sr) as usize).min(audio.len());
-            audio.drain(..n);
+        let audio_secs = self.audio.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        let update = self.stream.update(result.words, audio_secs, trailing);
+        self.show(update.new_words);
+        if trailing.is_some() && self.stream.sentence_ended() {
+            self.finish_translation();
         }
+        if let Some(secs) = update.cut_secs {
+            let samples = match trailing {
+                Some(_) => seconds(secs).min(self.audio.len()),
+                None => quietest_near(&self.audio, secs),
+            };
+            self.cut(samples);
+        }
+    }
 
-        // An empty pass (Whisper heard nothing in this window) keeps what is shown:
-        // only real silence, handled above, clears the caption. Clearing here made
-        // the box blink off and on between passes.
-        if !update.display.is_empty() && update.display != last_display {
-            last_display = update.display.clone();
-            emit_caption(&sink, &translate_slot, update.display, lang.effective());
+    /// Feeds captured audio until told to stop.
+    fn run(
+        mut self,
+        buffer: &Mutex<Vec<f32>>,
+        level: &Mutex<f32>,
+        stop_flag: &AtomicBool,
+        mut recognize: impl FnMut(&[f32], &str) -> Result<Transcription, String>,
+    ) {
+        let mut last_level_emit = std::time::Instant::now();
+        while !stop_flag.load(Ordering::SeqCst) {
+            thread::sleep(POLL_INTERVAL);
+            if last_level_emit.elapsed() >= LEVEL_INTERVAL {
+                last_level_emit = std::time::Instant::now();
+                if let Ok(lvl) = level.lock() {
+                    self.sink.emit(UiEvent::AudioLevel(*lvl));
+                }
+            }
+            let mut samples = match buffer.lock() {
+                Ok(mut buf) => std::mem::take(&mut *buf),
+                Err(_) => return,
+            };
+            self.feed(&mut samples, &mut recognize);
         }
     }
 }
 
-/// Cloud ASR: each request is a whole window of audio and returns plain text,
-/// so keep the simple rolling-window behaviour with a coarser cadence.
-#[allow(clippy::too_many_arguments)]
-fn run_cloud_loop(
-    api_key: String,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    level: Arc<Mutex<f32>>,
-    sink: SharedSink,
-    rt: Handle,
-    stop_flag: Arc<AtomicBool>,
-    language: String,
-    translate_slot: Option<Arc<TranslateSlot>>,
-) {
-    let cadence = Cadence::new(false);
-    let silence_hold = (TARGET_SAMPLE_RATE as f32 * SILENCE_HOLD_SECONDS) as usize;
-    let mut last_display = String::new();
-    let mut seen_len = 0usize;
-    let mut last_level_emit = std::time::Instant::now();
+fn seconds(secs: f32) -> usize {
+    (secs.max(0.0) * TARGET_SAMPLE_RATE as f32) as usize
+}
 
-    while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(POLL_INTERVAL);
+/// The quietest spot (in samples) within 0.3 s of `secs`, so that a cut in the
+/// middle of speech falls between two words rather than inside one.
+fn quietest_near(audio: &[f32], secs: f32) -> usize {
+    let frame = seconds(0.04);
+    let from = seconds(secs - 0.3);
+    let to = seconds(secs + 0.3).min(audio.len());
+    (from..to.saturating_sub(frame))
+        .step_by(frame / 2)
+        .min_by(|a, b| {
+            let loudness = |at: usize| audio::rms(&audio[at..at + frame]);
+            loudness(*a).total_cmp(&loudness(*b))
+        })
+        .map_or(seconds(secs).min(audio.len()), |at| at + frame / 2)
+}
 
-        if last_level_emit.elapsed() >= LEVEL_INTERVAL {
-            last_level_emit = std::time::Instant::now();
-            if let Ok(lvl) = level.lock() {
-                sink.emit(UiEvent::AudioLevel(*lvl));
+/// Splits plain text into words. Their times are unknown (all zero), which makes
+/// [`StreamState`] spread them over the audio.
+fn untimed_words(text: &str) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    for part in text.split_whitespace() {
+        let mut previous: Option<char> = None;
+        for c in part.chars() {
+            // CJK characters are words of their own; punctuation never is.
+            let continues = previous
+                .is_some_and(|p| !c.is_alphanumeric() || !(stream::is_cjk(c) || stream::is_cjk(p)));
+            match words.last_mut() {
+                Some(word) if continues => word.text.push(c),
+                _ => words.push(Word::new(&c.to_string(), 0.0, 0.0)),
             }
-        }
-
-        let chunk = {
-            let Ok(mut buf) = buffer.lock() else {
-                continue;
-            };
-            let new_since_last = buf.len().saturating_sub(seen_len);
-            if !cadence.ready(buf.len(), new_since_last) {
-                continue;
-            }
-            let start = buf.len().saturating_sub(cadence.window);
-            let chunk: Vec<f32> = buf[start..].to_vec();
-            buf.drain(0..start);
-            seen_len = buf.len();
-            chunk
-        };
-
-        if !has_recent_speech(&chunk, silence_hold, SILENCE_RMS_THRESHOLD) {
-            if !last_display.is_empty() {
-                last_display.clear();
-                emit_clear(&sink, &translate_slot);
-            }
-            continue;
-        }
-
-        let wav = audio::encode_wav_pcm16(&chunk, TARGET_SAMPLE_RATE);
-        let (text, detected) = match rt.block_on(cloud::transcribe(&api_key, wav, &language)) {
-            Ok(t) => (t.text.trim().to_string(), t.language),
-            Err(e) => {
-                eprintln!("cloud transcription error: {e}");
-                continue;
-            }
-        };
-        let source = if language == "auto" {
-            detected.map(str::to_string)
-        } else {
-            Some(language.clone())
-        };
-        if text.is_empty() || is_annotation(&text) {
-            if !last_display.is_empty() {
-                last_display.clear();
-                emit_clear(&sink, &translate_slot);
-            }
-        } else if text != last_display {
-            last_display = text.clone();
-            emit_caption(&sink, &translate_slot, text, source);
+            previous = Some(c);
         }
     }
+    words
 }
 
 pub(crate) fn now_ms() -> u128 {
@@ -1057,67 +919,95 @@ mod latency_profile {
 }
 
 #[cfg(test)]
-mod cadence_tests {
+mod captioner_tests {
     use super::*;
+    use crate::events::FnSink;
 
     #[test]
-    fn local_cadence_shows_a_caption_after_one_second() {
-        let c = Cadence::new(true);
-        assert_eq!(c.window, 48_000);
-        assert!(!c.ready(8_000, 8_000), "0.5 s is too little audio");
-        assert!(c.ready(16_000, 16_000), "1 s of audio fires immediately");
-        assert!(!c.ready(40_000, 3_000), "wait for ~0.4 s of new audio");
-        assert!(c.ready(40_000, 6_400));
+    fn local_cadence_shows_a_caption_after_about_a_second() {
+        let c = LOCAL_CADENCE;
+        assert!(!c.ready(8_000, 8_000, true), "0.5 s is too little audio");
+        assert!(c.ready(16_000, 16_000, true));
+        assert!(
+            !c.ready(40_000, 3_000, true),
+            "wait for ~0.4 s of new audio"
+        );
+        assert!(c.ready(40_000, 6_400, true));
+        assert!(c.ready(13_000, 6_400, false));
     }
 
     #[test]
-    fn cloud_cadence_is_coarser() {
-        let c = Cadence::new(false);
-        assert!(!c.ready(16_000, 16_000));
-        assert!(c.ready(24_000, 24_000));
-        assert!(!c.ready(48_000, 12_000));
-    }
-
-    #[test]
-    fn first_caption_latency_is_a_fraction_of_the_old_design() {
-        // Old design: nothing until 3 s of audio were buffered.
-        let c = Cadence::new(true);
-        let first_ready_secs = (1..=1000)
-            .map(|i| i * 160) // 10 ms of audio per tick
-            .find(|&n| c.ready(n, n))
-            .unwrap() as f32
-            / 16_000.0;
-        assert!(first_ready_secs <= 1.01, "{first_ready_secs}");
-    }
-
-    #[test]
-    fn detects_recent_speech_only_in_the_trailing_window() {
+    fn a_short_word_in_a_long_silence_counts_as_speech() {
         let mut audio = vec![0.0f32; 48_000];
-        // speech early in the window, silence for the last 2 s
-        for s in &mut audio[..16_000] {
-            *s = 0.2;
-        }
-        let hold = 24_000;
-        assert!(!has_recent_speech(&audio, hold, 0.004));
-        assert!(has_recent_speech(&audio, 48_000, 0.004));
-        // speech right at the end
-        for s in &mut audio[44_000..] {
-            *s = 0.2;
-        }
-        assert!(has_recent_speech(&audio, hold, 0.004));
-        assert!(!has_recent_speech(&[], hold, 0.004));
+        assert!(!has_speech(&audio, SILENCE_RMS_THRESHOLD));
+        assert!(!has_speech(&[], SILENCE_RMS_THRESHOLD));
+        audio[40_000..43_200].fill(0.15);
+        assert!(has_speech(&audio, SILENCE_RMS_THRESHOLD));
     }
 
     #[test]
-    fn a_short_word_in_a_long_silent_window_still_counts_as_speech() {
-        // The old whole-window RMS check diluted a short utterance below the
-        // threshold, delaying the first caption.
-        let mut audio = vec![0.0f32; 48_000];
-        for s in &mut audio[40_000..43_200] {
-            *s = 0.15;
+    fn cuts_fall_into_the_gap_between_words() {
+        let mut audio = vec![0.2f32; 32_000];
+        audio[17_000..19_000].fill(0.0);
+        let cut = quietest_near(&audio, 1.0);
+        assert!((17_000..19_000).contains(&cut), "{cut}");
+        assert!(quietest_near(&audio, 9.0) <= audio.len());
+        assert_eq!(quietest_near(&[], 1.0), 0);
+    }
+
+    #[test]
+    fn plain_text_is_split_into_words() {
+        let text =
+            |t: &str| -> Vec<String> { untimed_words(t).into_iter().map(|w| w.text).collect() };
+        assert_eq!(text(" Dzień dobry, panie."), ["Dzień", "dobry,", "panie."]);
+        assert_eq!(text("你好。AI 世"), ["你", "好。", "AI", "世"]);
+    }
+
+    /// Speech, then silence: words are only appended, and the caption is cleared
+    /// once, with a session that makes late words recognisable.
+    #[test]
+    fn captions_are_appended_and_cleared_after_a_long_silence() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let sink: SharedSink = Arc::new(FnSink(move |e| log.lock().unwrap().push(e)));
+        let mut captioner = Captioner::new(sink, None, "en", LOCAL_CADENCE);
+        let spoken = ["one", "two", "three", "four"];
+        for tick in 0..80 {
+            // 0.1 s per tick: 2 s of speech (two words a second), then silence
+            let level = if tick < 20 { 0.2 } else { 0.0 };
+            captioner.feed(&mut vec![level; 1_600], |audio, lang| {
+                assert_eq!(lang, "en");
+                let secs = audio.len() as f32 / 16_000.0;
+                let words = spoken
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| Word::new(w, i as f32 * 0.5, i as f32 * 0.5 + 0.4))
+                    .filter(|w| w.t1 <= secs)
+                    .collect();
+                Ok(Transcription {
+                    words,
+                    detected_lang: None,
+                })
+            });
         }
-        assert!(audio::rms(&audio) < 0.05);
-        assert!(has_recent_speech(&audio, 24_000, SILENCE_RMS_THRESHOLD));
+        let events = events.lock().unwrap();
+        let mut text = String::new();
+        let mut cleared = Vec::new();
+        let mut started = 0;
+        for event in events.iter() {
+            match event {
+                UiEvent::Caption(CaptionEvent::Append { session, words, .. }) => {
+                    assert!(cleared.is_empty(), "nothing is said after the pause");
+                    started = *session;
+                    words.iter().for_each(|w| w.append_to(&mut text));
+                }
+                UiEvent::Caption(CaptionEvent::Clear { at }) => cleared.push(*at),
+                _ => {}
+            }
+        }
+        assert_eq!(text, "one two three four");
+        assert_eq!(cleared.len(), 1);
+        assert!(cleared[0] >= started);
     }
 }
 
@@ -1209,8 +1099,10 @@ mod word_tests {
     }
 }
 
-/// Feeds a WAV into the real local streaming loop in real time and reports how
-/// the captions evolve. Ignored: needs a model and a recording.
+/// Feeds a WAV into the real local pipeline and prints how the captions evolve.
+/// Ignored: needs a model and a recording. With `UNICAPTIONS_TEST_TARGET` it also
+/// translates (in real time, like the app), which needs `UNICAPTIONS_TEST_HOME`
+/// with the model downloaded.
 ///
 /// `UNICAPTIONS_TEST_WAV=... UNICAPTIONS_TEST_MODEL=<ggml.bin> UNICAPTIONS_TEST_LANG=pl|auto|en \
 ///   cargo test --release -p unicaptions-core --lib streaming_timeline -- --ignored --nocapture`
@@ -1218,6 +1110,7 @@ mod word_tests {
 mod streaming_profile {
     use super::*;
     use crate::events::FnSink;
+    use crate::translate::Router;
     use std::time::Instant;
 
     fn read_wav_16k(path: &str) -> Vec<f32> {
@@ -1247,115 +1140,87 @@ mod streaming_profile {
     #[test]
     #[ignore = "profiling aid; needs a model and a wav"]
     fn streaming_timeline() {
-        let samples = read_wav_16k(&std::env::var("UNICAPTIONS_TEST_WAV").unwrap());
+        let mut samples = read_wav_16k(&std::env::var("UNICAPTIONS_TEST_WAV").unwrap());
+        samples.extend(vec![0.0f32; 16_000 * 6]);
         let model = std::env::var("UNICAPTIONS_TEST_MODEL").unwrap();
         let lang = std::env::var("UNICAPTIONS_TEST_LANG").unwrap_or_else(|_| "auto".into());
+        let target = std::env::var("UNICAPTIONS_TEST_TARGET").ok();
 
         let ctx =
             WhisperContext::new_with_params(&model, WhisperContextParameters::default()).unwrap();
-        let state = ctx.create_state().unwrap();
+        let mut state = ctx.create_state().unwrap();
+        transcribe_local(&mut state, &[0.0; 16_000], &lang).unwrap();
 
-        let events: Arc<Mutex<Vec<(f32, UiEvent)>>> = Arc::new(Mutex::new(Vec::new()));
-        let t0 = Instant::now();
-        let log = events.clone();
+        // Milliseconds of audio played so far.
+        let clock = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (now, texts) = (clock.clone(), Mutex::new([String::new(), String::new()]));
         let sink: SharedSink = Arc::new(FnSink(move |e| {
-            if matches!(e, UiEvent::Caption(_)) {
-                log.lock().unwrap().push((t0.elapsed().as_secs_f32(), e));
+            let at = now.load(Ordering::SeqCst) as f32 / 1000.0;
+            let mut texts = texts.lock().unwrap();
+            match e {
+                UiEvent::Caption(CaptionEvent::Append { track, words, .. }) => {
+                    let i = usize::from(track == Track::Translation);
+                    let before = texts[i].len();
+                    words.iter().for_each(|w| w.append_to(&mut texts[i]));
+                    println!("  +{at:5.2}s  {track:?} += {:?}", &texts[i][before..]);
+                }
+                UiEvent::Caption(CaptionEvent::Clear { .. }) => {
+                    println!("  +{at:5.2}s  clear");
+                    for text in texts.iter_mut().map(std::mem::take) {
+                        println!("FINAL {}", text.replace('\n', " / "));
+                    }
+                }
+                _ => {}
             }
         }));
 
-        let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let level = Arc::new(Mutex::new(0.0f32));
+        let rt = tokio::runtime::Runtime::new().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-
-        // Optional: translate into UNICAPTIONS_TEST_TARGET with the local models
-        // (needs UNICAPTIONS_TEST_HOME with the model downloaded).
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let (slot, translate_handle) = match std::env::var("UNICAPTIONS_TEST_TARGET") {
-            Ok(target) => {
-                let paths = Paths::in_dir(std::path::Path::new(
-                    &std::env::var("UNICAPTIONS_TEST_HOME").unwrap(),
-                ));
+        let (queue, worker) = target
+            .as_ref()
+            .and_then(|target| {
+                let home = std::env::var("UNICAPTIONS_TEST_HOME").unwrap();
                 let router = Router::new(
-                    paths,
+                    crate::paths::Paths::in_dir(std::path::Path::new(&home)),
                     sink.clone(),
                     rt.handle().clone(),
                     Arc::new(tokio::sync::Mutex::new(())),
                     &lang,
-                    &target,
+                    target,
                 );
-                spawn_translate_worker(
-                    sink.clone(),
-                    rt.handle().clone(),
-                    stop.clone(),
-                    TranslateConfig::Local(Box::new(router)),
-                )
-            }
-            Err(_) => (None, None),
-        };
-        let worker = {
-            let (b, l, s, st) = (buffer.clone(), level.clone(), sink.clone(), stop.clone());
-            thread::spawn(move || run_local_loop(state, b, l, s, st, lang, slot))
-        };
+                let backend = live::Backend::Local(Box::new(router));
+                live::spawn(sink.clone(), rt.handle().clone(), stop.clone(), backend)
+            })
+            .unzip();
 
-        // Let the warm-up finish, then stream the recording in real time
-        // (20 ms chunks), followed by 3.5 s of silence.
-        thread::sleep(Duration::from_millis(1500));
-        let feed_start = Instant::now();
-        let mut padded = samples.clone();
-        padded.extend(std::iter::repeat_n(0.0f32, 16_000 * 7 / 2));
-        let t_feed0 = t0.elapsed().as_secs_f32();
-        for (i, chunk) in padded.chunks(320).enumerate() {
-            buffer.lock().unwrap().extend_from_slice(chunk);
-            let due = Duration::from_millis(20 * (i as u64 + 1));
-            if let Some(wait) = due.checked_sub(feed_start.elapsed()) {
-                thread::sleep(wait);
-            }
+        let mut captioner = Captioner::new(sink, queue, &lang, LOCAL_CADENCE);
+        let (mut passes, mut busy) = (0, Duration::ZERO);
+        let started = Instant::now();
+        let (mut fed, mut played) = (0, 0);
+        while played < samples.len() {
+            let tick = if target.is_some() {
+                thread::sleep(POLL_INTERVAL);
+                (seconds(started.elapsed().as_secs_f32()) - fed).min(samples.len() - played)
+            } else {
+                400
+            };
+            fed += tick;
+            let end = (played + tick).min(samples.len());
+            clock.store(end / 16, Ordering::SeqCst);
+            captioner.feed(&mut samples[played..end].to_vec(), |audio, language| {
+                let t = Instant::now();
+                let result = transcribe_words(&mut state, audio, language);
+                passes += 1;
+                busy += t.elapsed();
+                result
+            });
+            played = end;
         }
-        thread::sleep(Duration::from_millis(500));
         stop.store(true, Ordering::SeqCst);
-        worker.join().unwrap();
-        if let Some(h) = translate_handle {
-            h.join().unwrap();
+        if let Some(worker) = worker {
+            worker.join().unwrap();
         }
-
-        let ev = events.lock().unwrap();
-        println!(
-            "audio: {:.1}s speech + 3.5s silence",
-            samples.len() as f32 / 16_000.0
-        );
-        let mut prev = String::new();
-        let (mut revisions, mut regress) = (0, 0);
-        for (t, e) in ev.iter() {
-            let UiEvent::Caption(c) = e else { continue };
-            let rel = t - t_feed0;
-            if c.translated_text.is_some() {
-                println!(
-                    "  +{rel:5.2}s  [translation] {:?}",
-                    c.translated_text.as_deref().unwrap()
-                );
-                continue;
-            }
-            println!("  +{rel:5.2}s  {:?}", c.text);
-            if !prev.is_empty() && !c.text.is_empty() {
-                revisions += 1;
-                // everything except the last ~7 words (about 2.5 s of speech) of the previous caption
-                // must still be a prefix of the new one
-                let words: Vec<&str> = prev.split_whitespace().collect();
-                let stable = words[..words.len().saturating_sub(7)].join(" ");
-                let flat = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !flat.starts_with(&stable) {
-                    regress += 1;
-                    println!("    ^ head changed (expected prefix {stable:?})");
-                }
-            }
-            prev = c.text.clone();
-        }
-        println!("updates: {revisions}, head regressions: {regress}");
+        println!("{passes} passes, {:?} on average", busy / passes.max(1));
     }
 }
 

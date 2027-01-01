@@ -21,8 +21,14 @@ pub fn deepl_target(lang: &str) -> String {
 }
 
 /// Translates text using the DeepL API. Free-tier keys (suffixed `:fx`) use
-/// the free API host; paid keys use the standard host.
-pub async fn translate(api_key: &str, text: &str, target_lang: &str) -> Result<String, String> {
+/// the free API host; paid keys use the standard host. `context` is the text
+/// before `text`; it improves the result but is not translated itself.
+pub async fn translate(
+    api_key: &str,
+    text: &str,
+    target_lang: &str,
+    context: &str,
+) -> Result<String, String> {
     let base = if api_key.trim_end().ends_with(":fx") {
         "https://api-free.deepl.com"
     } else {
@@ -33,9 +39,14 @@ pub async fn translate(api_key: &str, text: &str, target_lang: &str) -> Result<S
     let client = reqwest::Client::new();
     let response = client
         .post(format!("{base}/v2/translate"))
+        // (DeepL no longer accepts the key as a form field.)
+        .header(
+            "Authorization",
+            format!("DeepL-Auth-Key {}", api_key.trim()),
+        )
         .form(&[
-            ("auth_key", api_key),
             ("text", text),
+            ("context", context),
             ("target_lang", &target),
         ])
         .send()

@@ -12,6 +12,6 @@ pub mod settings;
 pub mod translate;
 
 pub use engine::{CaptioningParams, Engine};
-pub use events::{CaptionEvent, EventSink, ModelKind, SharedSink, UiEvent};
+pub use events::{CaptionEvent, CaptionWord, EventSink, ModelKind, SharedSink, Track, UiEvent};
 pub use paths::Paths;
 pub use settings::{Settings, SettingsStore};

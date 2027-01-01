@@ -20,24 +20,48 @@ impl ModelKind {
     }
 }
 
-/// One caption update. An empty `text` clears the overlay.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CaptionEvent {
+/// One word of a caption. Words are only ever added, never changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptionWord {
     pub text: String,
-    pub translated_text: Option<String>,
-    pub is_final: bool,
-    pub timestamp: u128,
+    /// No space before it: CJK text, or punctuation belonging to the last word.
+    pub glued: bool,
+    /// It starts a new sentence, which goes on a new line.
+    pub new_line: bool,
 }
 
-impl CaptionEvent {
-    pub fn clear(timestamp: u128) -> Self {
-        Self {
-            text: String::new(),
-            translated_text: None,
-            is_final: true,
-            timestamp,
+impl CaptionWord {
+    /// Adds the word to running text.
+    pub fn append_to(&self, text: &mut String) {
+        if self.new_line && !text.is_empty() {
+            text.push('\n');
+        } else if !self.glued && !text.is_empty() {
+            text.push(' ');
         }
+        text.push_str(&self.text);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Track {
+    Original,
+    Translation,
+}
+
+/// One caption update. Captions are append-only: what is on screen stays as it
+/// is until the whole caption is cleared.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptionEvent {
+    /// Add words to the end of a track. `session` is when (ms) the utterance
+    /// started; words of a session older than the last clear arrive too late and
+    /// must be dropped.
+    Append {
+        track: Track,
+        session: u128,
+        words: Vec<CaptionWord>,
+    },
+    /// The utterance is over: empty both tracks. Sessions before `at` are over.
+    Clear { at: u128 },
 }
 
 #[derive(Debug, Clone, PartialEq)]

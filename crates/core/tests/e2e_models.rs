@@ -8,13 +8,22 @@
 
 use std::path::PathBuf;
 use unicaptions_core::events::NullSink;
-use unicaptions_core::{asr, audio, translate, Paths};
+use unicaptions_core::{asr, audio, translate, CaptionEvent, Paths};
 
 fn test_paths() -> Paths {
     let home = std::env::var_os("UNICAPTIONS_TEST_HOME")
         .map(PathBuf::from)
         .expect("set UNICAPTIONS_TEST_HOME to a scratch directory");
     Paths::in_dir(&home)
+}
+
+/// The words a caption event adds.
+fn caption_text(event: &CaptionEvent) -> String {
+    let mut text = String::new();
+    if let CaptionEvent::Append { words, .. } = event {
+        words.iter().for_each(|w| w.append_to(&mut text));
+    }
+    text
 }
 
 /// Minimal RIFF/WAVE reader: 16-bit PCM, mono or stereo (stereo is downmixed).
@@ -125,7 +134,7 @@ fn live_pipeline_captions_system_audio_loopback() {
                 stamp_log
                     .lock()
                     .unwrap()
-                    .push((Instant::now(), c.text.clone()));
+                    .push((Instant::now(), caption_text(c)));
             }
             log.lock().unwrap().push(e);
         })),
@@ -186,7 +195,7 @@ fn live_pipeline_captions_system_audio_loopback() {
     let captions: Vec<String> = ev
         .iter()
         .filter_map(|e| match e {
-            UiEvent::Caption(c) if !c.text.is_empty() => Some(c.text.clone()),
+            UiEvent::Caption(c) => Some(caption_text(c)).filter(|t| !t.is_empty()),
             _ => None,
         })
         .collect();

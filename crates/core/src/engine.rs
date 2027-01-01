@@ -2,14 +2,14 @@
 //! methods the UI can call. Long-running work happens on an owned tokio
 //! runtime or dedicated threads and reports back through [`UiEvent`]s.
 
-use crate::asr::{self, AsrConfig, CaptioningHandle, TranslateConfig};
+use crate::asr::{self, AsrConfig, CaptioningHandle};
 use crate::audio::{self, CaptureHandle};
 use crate::events::{ModelKind, SharedSink, UiEvent};
 use crate::models::{self, ModelEntry};
 use crate::paths::Paths;
 use crate::secrets::{self, ApiProvider};
 use crate::settings::{AudioSource, Provider, WhisperSize};
-use crate::translate;
+use crate::translate::{self, live};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,14 +232,14 @@ impl Engine {
             AsrConfig::Local(model_path)
         };
 
-        let translate_config = match p.target_language {
+        let translation = match p.target_language {
             Some(lang) if p.translate_provider == Provider::Cloud => {
                 let key = secrets::get(ApiProvider::DeepL.secret_key())?
                     .ok_or("no DeepL API key saved for cloud translation")?;
-                TranslateConfig::Cloud {
+                Some(live::Backend::Cloud {
                     api_key: key,
                     target_lang: lang,
-                }
+                })
             }
             Some(lang) => {
                 // Models are loaded lazily for whichever language pair is needed
@@ -250,16 +250,16 @@ impl Engine {
                         target: lang.clone(),
                     });
                 }
-                TranslateConfig::Local(Box::new(translate::Router::new(
+                Some(live::Backend::Local(Box::new(translate::Router::new(
                     self.paths.clone(),
                     self.sink.clone(),
                     self.rt.handle().clone(),
                     self.download_lock.clone(),
                     &p.language,
                     &lang,
-                )))
+                ))))
             }
-            None => TranslateConfig::None,
+            None => None,
         };
 
         let sink = self.sink.clone();
@@ -268,7 +268,7 @@ impl Engine {
         let language = p.language;
         tokio::task::spawn_blocking(move || {
             let rt = handle.clone();
-            asr::start_captioning(sink, rt, asr_config, language, translate_config, source)
+            asr::start_captioning(sink, rt, asr_config, language, translation, source)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -287,9 +287,9 @@ impl Engine {
             CaptioningState::Starting(_) | CaptioningState::Idle => {}
         }
         self.sink
-            .emit(UiEvent::Caption(crate::events::CaptionEvent::clear(
-                asr::now_ms(),
-            )));
+            .emit(UiEvent::Caption(crate::events::CaptionEvent::Clear {
+                at: asr::now_ms(),
+            }));
         self.sink.emit(UiEvent::CaptioningStopped);
     }
 
@@ -320,7 +320,10 @@ mod tests {
         assert!(!engine.is_captioning_active());
         engine.stop_captioning();
         let events = log.lock().unwrap();
-        assert!(matches!(&events[0], UiEvent::Caption(c) if c.text.is_empty()));
+        assert!(matches!(
+            &events[0],
+            UiEvent::Caption(crate::events::CaptionEvent::Clear { .. })
+        ));
         assert_eq!(events[1], UiEvent::CaptioningStopped);
     }
 

@@ -79,6 +79,8 @@ Output lands in `dist/`. Pushing a `v*` tag runs the **Release** workflow, which
 
 Audio is captured via [`cpal`](https://github.com/RustAudio/cpal) (microphone) or WASAPI loopback (system audio on Windows), resampled to 16 kHz mono, and streamed through a rolling buffer to the active speech recognition backend. Recognized text is optionally passed through a translation backend and pushed to a transparent, always-on-top overlay window, independent from the main Settings window.
 
+Captions are **append-only**: a word is shown once two consecutive recognition passes agree on it, and from then on it is never changed or moved. Translations work the same way: text is translated sentence by sentence, and while a sentence is still being spoken its translation is only ever continued, never rewritten (DeepL receives finished sentences and clauses only).
+
 Speech and translation models are downloaded on demand into the app's data directory the first time they're used, and can be managed (downloaded/deleted) from the **Models** tab. API keys are stored in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux) — never in the settings file.
 
 The code is a Cargo workspace:

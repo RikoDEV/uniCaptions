@@ -1,4 +1,5 @@
 pub mod cloud;
+pub mod live;
 
 use crate::events::{EventSink, ModelKind, UiEvent};
 use crate::paths::Paths;
@@ -433,7 +434,16 @@ fn load_tokenizer(path: &Path) -> Result<Tokenizer, String> {
     Tokenizer::from_str(&json.to_string()).map_err(|e| e.to_string())
 }
 
-const MAX_OUTPUT_TOKENS: usize = 128;
+/// Generation stops after `2 * source length + this` tokens: a model that has
+/// started to repeat itself never ends on its own.
+const EXTRA_OUTPUT_TOKENS: usize = 16;
+
+/// A translation as tokens of the model that made it.
+pub struct Tokens {
+    pub tokens: Vec<u32>,
+    /// For each token: does it start a new word?
+    pub starts_word: Vec<bool>,
+}
 
 /// Per-layer KV cache for the merged decoder. Self-attention (`decoder`)
 /// keys/values grow by one position each step; cross-attention (`encoder`)
@@ -449,6 +459,25 @@ struct LayerCache {
 
 impl Translator {
     pub fn translate(&mut self, text: &str) -> Result<String, String> {
+        let tokens = self.generate(text, &[])?;
+        self.decode(&tokens)
+    }
+
+    pub fn decode(&self, tokens: &[u32]) -> Result<String, String> {
+        self.tokenizer
+            .decode(tokens, true)
+            .map_err(|e| e.to_string())
+    }
+
+    fn starts_word(&self, token: u32) -> bool {
+        self.tokenizer
+            .id_to_token(token)
+            .is_some_and(|t| t.starts_with('\u{2581}') || t.chars().any(crate::asr::stream::is_cjk))
+    }
+
+    /// Translates `text` into tokens (without the end marker). The translation is
+    /// forced to start with `prefix`.
+    fn generate(&mut self, text: &str, prefix: &[u32]) -> Result<Vec<u32>, String> {
         let encoding = self
             .tokenizer
             .encode(text, true)
@@ -456,7 +485,7 @@ impl Translator {
         let input_ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
         let seq_len = input_ids.len();
         if seq_len == 0 {
-            return Ok(String::new());
+            return Ok(prefix.to_vec());
         }
         let attention_mask: Vec<i64> = vec![1; seq_len];
 
@@ -492,7 +521,7 @@ impl Translator {
         let mut output_ids: Vec<u32> = Vec::new();
 
         #[allow(clippy::explicit_counter_loop)]
-        for step in 0..MAX_OUTPUT_TOKENS {
+        for step in 0..prefix.len() + 2 * seq_len + EXTRA_OUTPUT_TOKENS {
             let use_cache_branch = step > 0;
 
             let mut inputs: Vec<(std::borrow::Cow<str>, ort::session::SessionInputValue)> =
@@ -561,20 +590,23 @@ impl Translator {
             let vocab_size = *logits_shape.last().ok_or("empty logits shape")? as usize;
             let last_step_logits = &logits_data[0..vocab_size];
 
-            let (next_token, _) =
-                last_step_logits
-                    .iter()
-                    .enumerate()
-                    .fold(
-                        (0usize, f32::MIN),
-                        |acc, (i, &v)| {
-                            if v > acc.1 {
-                                (i, v)
-                            } else {
-                                acc
-                            }
-                        },
-                    );
+            let (best_token, _) = last_step_logits
+                .iter()
+                .enumerate()
+                // The start marker is never a valid output.
+                .filter(|(i, _)| *i as i64 != self.config.decoder_start_token_id)
+                .fold(
+                    (0usize, f32::MIN),
+                    |acc, (i, &v)| {
+                        if v > acc.1 {
+                            (i, v)
+                        } else {
+                            acc
+                        }
+                    },
+                );
+
+            let next_token = prefix.get(step).map_or(best_token, |t| *t as usize);
 
             // Pull this step's present.* outputs into the cache before
             // `decoder_outputs` (and the borrows into it) go out of scope.
@@ -612,9 +644,7 @@ impl Translator {
             next_input_token = next_token as i64;
         }
 
-        self.tokenizer
-            .decode(&output_ids, true)
-            .map_err(|e| e.to_string())
+        Ok(output_ids)
     }
 }
 
@@ -696,6 +726,26 @@ impl Router {
     /// used when the spoken-language setting is `auto`. Returns `None` when
     /// there is nothing to translate or it is not possible (the user is told).
     pub fn translate(&mut self, text: &str, detected: Option<&str>) -> Option<String> {
+        let result = self.translate_onwards(text, detected, &[])?;
+        Some(self.decode(&result.tokens))
+    }
+
+    /// Text for tokens of the latest translation.
+    pub fn decode(&self, tokens: &[u32]) -> String {
+        self.loaded
+            .last()
+            .and_then(|(_, t)| t.decode(tokens).ok())
+            .unwrap_or_default()
+    }
+
+    /// Like [`Router::translate`], but the translation has to start with `prefix`
+    /// (tokens of an earlier translation in the same direction).
+    pub fn translate_onwards(
+        &mut self,
+        text: &str,
+        detected: Option<&str>,
+        prefix: &[u32],
+    ) -> Option<Tokens> {
         // Still waiting for language detection: nothing to do yet.
         let source = Self::resolve_source(&self.configured_source, detected)?.to_string();
         let target = self.target.clone();
@@ -709,23 +759,33 @@ impl Router {
                 return None;
             }
         };
-        if steps.is_empty() {
-            return None; // already in the target language
-        }
+        // `None`: already in the target language.
+        let last = steps.len().checked_sub(1)?;
         let mut current = text.to_string();
-        for pair in steps {
-            let key = format!("fail:{}", pair.id());
-            let result = self.translator(&pair).and_then(|t| t.translate(&current));
+        for (i, pair) in steps.iter().enumerate() {
+            let result = self.translator(pair).and_then(|t| {
+                if i < last {
+                    current = t.translate(&current)?;
+                    return Ok(None);
+                }
+                let tokens = t.generate(&current, prefix)?;
+                let starts_word = tokens.iter().map(|id| t.starts_word(*id)).collect();
+                Ok(Some(Tokens {
+                    tokens,
+                    starts_word,
+                }))
+            });
             match result {
-                Ok(t) => current = t,
+                Ok(None) => {}
+                Ok(tokens) => return tokens,
                 Err(e) => {
                     eprintln!("translation error ({}): {e}", pair.id());
-                    self.warn_once(key, UiEvent::TranslationFailed(e));
+                    self.warn_once(format!("fail:{}", pair.id()), UiEvent::TranslationFailed(e));
                     return None;
                 }
             }
         }
-        Some(current)
+        None
     }
 }
 

@@ -30,7 +30,7 @@ impl EventSink for AppSink {
     fn emit(&self, event: UiEvent) {
         match &event {
             UiEvent::Caption(c) => {
-                self.overlay.set_caption(c);
+                self.overlay.apply(c);
                 self.ctx.request_repaint_of(overlay_viewport_id());
                 return;
             }
@@ -171,40 +171,52 @@ impl UniApp {
             }
         }
 
-        // Development aid: show a fixed caption without needing a microphone.
+        // Development aid: show a caption without needing a microphone.
+        // UNICAPTIONS_DEMO_STREAM_MS=N adds the words one at a time, like live
+        // captions, repeating forever (to look at the animation).
         #[cfg(debug_assertions)]
         if let Ok(text) = std::env::var("UNICAPTIONS_DEMO_CAPTION") {
-            let translated_text = std::env::var("UNICAPTIONS_DEMO_TRANSLATION").ok();
-            // UNICAPTIONS_DEMO_STREAM_MS=N reveals the words one at a time, like live
-            // captions, repeating forever (to look at the word animation).
-            match std::env::var("UNICAPTIONS_DEMO_STREAM_MS")
+            use unicaptions_core::{CaptionEvent, CaptionWord, Track};
+            let words = |text: &str| -> Vec<CaptionWord> {
+                text.split_whitespace()
+                    .map(|w| CaptionWord {
+                        text: w.into(),
+                        ..CaptionWord::default()
+                    })
+                    .collect()
+            };
+            let original = words(&text);
+            let translation =
+                words(&std::env::var("UNICAPTIONS_DEMO_TRANSLATION").unwrap_or_default());
+            let step = std::env::var("UNICAPTIONS_DEMO_STREAM_MS")
                 .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
+                .and_then(|v| v.parse::<u64>().ok());
+            let (overlay, ctx) = (overlay.clone(), ctx.clone());
+            let show = move |track, words: &[CaptionWord]| {
+                overlay.apply(&CaptionEvent::Append {
+                    track,
+                    session: 0,
+                    words: words.to_vec(),
+                });
+                ctx.request_repaint_of(overlay_viewport_id());
+            };
+            match step {
                 Some(ms) => {
-                    let overlay = overlay.clone();
-                    let ctx = ctx.clone();
                     std::thread::spawn(move || loop {
-                        let words: Vec<&str> = text.split(' ').collect();
-                        for n in 1..=words.len() {
-                            overlay.set_caption(&unicaptions_core::CaptionEvent {
-                                text: words[..n].join(" "),
-                                translated_text: None,
-                                is_final: false,
-                                timestamp: 0,
-                            });
-                            ctx.request_repaint_of(overlay_viewport_id());
+                        for i in 0..original.len().max(translation.len()) {
+                            show(Track::Original, original.get(i..=i).unwrap_or_default());
+                            show(
+                                Track::Translation,
+                                translation.get(i..=i).unwrap_or_default(),
+                            );
                             std::thread::sleep(std::time::Duration::from_millis(ms));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(ms * 3));
                     });
                 }
-                None => overlay.set_caption(&unicaptions_core::CaptionEvent {
-                    text,
-                    translated_text,
-                    is_final: true,
-                    timestamp: 0,
-                }),
+                None => {
+                    show(Track::Original, &original);
+                    show(Track::Translation, &translation);
+                }
             }
         }
 
